@@ -5,7 +5,7 @@ Standalone ray tracer
 
 A CPU port of the fragment-shader ray tracer built in the guided activity
 "Ray tracing, step by step" (topics 1-9), written as an ordinary program
-instead of a WebGL shader.
+instead of a WebGL shader, and then extended.
 
 The shader runs main() once per pixel on the GPU. Here every function works
 on N rays at once (NumPy arrays of shape (N, 3)), so "for each pixel" is one
@@ -16,23 +16,29 @@ array operation instead of a loop. The math is the same, function for function:
     hit_plane     <- hitPlane      t = n.(q - p) / n.d
     hit_triangle  <- hitTriangle   plane hit, then three edge tests
     trace_scene   <- traceScene    closest hit: each test uses tMax = best t so far
-    shade         <- shade         ambient + diffuse + Blinn-Phong specular, shadow ray
+    shade         <- shade         ambient + diffuse + Blinn-Phong specular, shadow rays
     render        <- main          reflection as a loop with a running weight
 
-Added beyond the activity: anti-aliasing (several rays per pixel), a scene
-described as lists of objects (any number of spheres and triangles), and a
-second, smaller mirror sphere so that mirrors can see each other.
+Added beyond the activity:
+  - a scene made of lists of objects (any number of spheres and triangles)
+  - several colored lights, each with a size, which gives soft shadows
+  - a mirror-polished floor, so the ground reflects the scene
+  - crystals built from triangles (octahedra)
+  - a dusk sky with a low sun, and distance fog toward the horizon
+  - anti-aliasing (several rays per pixel) and filmic tone mapping
 
 Usage
 -----
     pip install numpy pillow
-    python raytracer.py                       # writes render.png (640 x 480)
-    python raytracer.py --width 1280 --height 960 --samples 3 --depth 5
-    python raytracer.py --activity-scene      # exactly the activity's scene
-    python raytracer.py --show                # also open the image in a viewer
+    python raytracer.py                  # the showcase scene -> render.png (1280 x 720)
+    python raytracer.py --show           # also open the image in a viewer
+    python raytracer.py --width 1920 --height 1080 --samples 4
+    python raytracer.py --activity-scene --width 640 --height 480 --samples 2 --depth 1
+                                         # exactly the activity's scene
 """
 
 import argparse
+import colorsys
 import math
 import time
 
@@ -41,7 +47,6 @@ from PIL import Image
 
 T_FAR = 1.0e30      # tMax with no real limit
 EPSILON = 1.0e-3    # a tiny step off a surface (avoids shadow acne)
-AMBIENT = 0.2       # how much light reaches everything
 SPECULAR = 0.5      # how bright the highlight is
 UP = np.array([0.0, 1.0, 0.0])
 
@@ -56,6 +61,16 @@ def dot(a, b):
 
 def normalize(a):
     return a / np.linalg.norm(a, axis=-1, keepdims=True)
+
+
+def mix(a, b, k):
+    """GLSL's mix: a where k = 0, b where k = 1. k has shape (N,)."""
+    return a + (b - a) * k[:, None]
+
+
+def smoothstep(lo, hi, x):
+    k = np.clip((x - lo) / (hi - lo), 0.0, 1.0)
+    return k * k * (3.0 - 2.0 * k)
 
 
 def ray_at(origin, direction, t):
@@ -83,8 +98,31 @@ class Triangle:
         self.mirror = float(mirror)
 
 
+class Light:
+    """A point light. With size > 0 it is a small ball, which makes soft shadows."""
+    def __init__(self, pos, color=(1.0, 1.0, 1.0), size=0.0):
+        self.pos = np.array(pos, dtype=float)
+        self.color = np.array(color, dtype=float)
+        self.size = float(size)
+
+
+def octahedron(center, radius, height, color, mirror, turn=0.0):
+    """A crystal: eight triangles around a square middle, with a top and a bottom tip."""
+    c = np.array(center, dtype=float)
+    ring = [c + radius * np.array([math.cos(turn + k * math.pi / 2), 0.0, math.sin(turn + k * math.pi / 2)])
+            for k in range(4)]
+    top, bottom = c + np.array([0.0, height, 0.0]), c - np.array([0.0, height, 0.0])
+    tris = []
+    for k in range(4):
+        p, q = ring[k], ring[(k + 1) % 4]
+        tris.append(Triangle(p, q, top, color, mirror))
+        tris.append(Triangle(q, p, bottom, color, mirror))
+    return tris
+
+
 class Scene:
-    def __init__(self, activity_scene=False):
+    """The activity's scene: one mirror sphere, the ground, one triangle, one light."""
+    def __init__(self):
         # The camera.
         self.eye = np.array([0.0, 0.3, 0.0])
         self.target = np.array([0.0, 0.0, -4.0])
@@ -92,37 +130,96 @@ class Scene:
         # The ground: the plane through q with normal n, with a checkerboard.
         self.plane_point = np.array([0.0, -1.0, 0.0])
         self.plane_normal = UP
-        # A point light, like a lamp.
-        self.light_pos = np.array([0.0, 4.4, -3.6])
+        self.plane_mirror = 0.0
+        self.checker_colors = (np.full(3, 0.85), np.full(3, 0.35))
+        # Light.
+        self.ambient = 0.2                      # how much light reaches everything
+        self.lights = [Light([0.0, 4.4, -3.6])]
         self.shininess = 32.0
-        # The activity's objects: a mirror sphere and an upright triangle.
+        # Objects.
         self.spheres = [Sphere([0, 0, -4], 1.0, [0.90, 0.35, 0.25], mirror=0.6)]
-        self.triangles = [Triangle([-2.5, -1, -7], [2.5, -1, -7], [0, 2.2, -7],
-                                   [0.35, 0.75, 0.45])]
-        if not activity_scene:
-            # My additions: two more spheres, so mirrors reflect each other.
-            self.spheres.append(Sphere([-1.9, -0.45, -3.1], 0.55, [0.25, 0.45, 0.90], mirror=0.5))
-            self.spheres.append(Sphere([1.7, -0.6, -2.7], 0.40, [0.95, 0.80, 0.25]))
-            self.light_pos = np.array([1.5, 4.4, -2.0])
+        self.triangles = [Triangle([-2.5, -1, -7], [2.5, -1, -7], [0, 2.2, -7], [0.35, 0.75, 0.45])]
+        # Sky, fog and the final color step.
+        self.sky = "day"
+        self.fog = 0.0                          # 0 = no fog
+        self.fog_color = np.zeros(3)
+        self.tone_map = False
 
 
-def background(direction):
-    """What a ray that hits nothing sees: a sky, lighter near the horizon."""
-    k = 0.5 * (direction[:, 1] + 1.0)             # 0 straight down, 1 straight up
-    low, high = np.array([0.85, 0.90, 1.00]), np.array([0.35, 0.55, 0.90])
-    return low + (high - low) * k[:, None]
+class ShowcaseScene(Scene):
+    """Dusk: a chrome sphere in a ring of colored spheres, on a polished floor."""
+    def __init__(self):
+        super().__init__()
+        self.eye = np.array([0.0, 1.15, 3.4])
+        self.target = np.array([0.0, 0.05, -4.5])
+        self.fov_y = math.radians(42.0)
+
+        self.plane_mirror = 0.35
+        self.checker_colors = (np.array([0.42, 0.40, 0.45]), np.array([0.012, 0.012, 0.02]))
+
+        self.ambient = 0.03
+        self.shininess = 90.0
+        self.lights = [
+            Light([3.5, 6.0, 1.0], [0.95, 0.70, 0.45], size=0.3),     # warm key light
+            Light([-5.0, 3.5, -1.5], [0.28, 0.10, 0.60], size=0.3),   # violet fill
+            Light([0.5, 3.0, -10.5], [0.05, 0.35, 0.50], size=0.3),   # teal light from behind
+        ]
+
+        # The big chrome sphere, and a ring of colored spheres around it.
+        center = np.array([0.0, 0.25, -4.5])
+        self.spheres = [Sphere(center, 1.25, [0.92, 0.93, 0.96], mirror=0.88)]
+        count, ring_radius, r = 10, 2.75, 0.42
+        for k in range(count):
+            angle = 2.0 * math.pi * (k + 0.5) / count
+            pos = [center[0] + ring_radius * math.cos(angle), -1.0 + r, center[2] + ring_radius * math.sin(angle)]
+            color = np.array(colorsys.hsv_to_rgb(k / count, 0.85, 1.0)) ** 2.2   # screen color -> light
+            self.spheres.append(Sphere(pos, r, color, mirror=0.30))
+
+        # Crystals made of triangles, standing behind the ring.
+        self.triangles = []
+        self.triangles += octahedron([-4.3, 0.55, -7.6], 0.95, 1.55, [0.02, 0.70, 0.32], mirror=0.45, turn=0.5)
+        self.triangles += octahedron([4.3, 0.55, -7.6], 0.95, 1.55, [0.50, 0.06, 0.90], mirror=0.45, turn=0.3)
+        self.triangles += octahedron([0.0, 1.6, -10.5], 1.3, 2.6, [0.90, 0.25, 0.03], mirror=0.40, turn=0.8)
+
+        self.sky = "dusk"
+        self.fog = 0.007
+        self.fog_color = np.array([0.30, 0.07, 0.08])
+        self.tone_map = True
 
 
-def checker(x):
+SUN_DIR = np.array([0.12, 0.10, -1.0]) / np.linalg.norm([0.12, 0.10, -1.0])
+
+
+def background(scene, direction):
+    """What a ray that hits nothing sees."""
+    y = direction[:, 1]
+    if scene.sky == "day":
+        # A sky, lighter near the horizon.
+        k = 0.5 * (y + 1.0)                     # 0 straight down, 1 straight up
+        return mix(np.array([0.85, 0.90, 1.00]), np.array([0.35, 0.55, 0.90]), k)
+
+    # Dusk: orange at the horizon, through magenta, to deep blue overhead.
+    horizon, middle, top = np.array([1.00, 0.26, 0.05]), np.array([0.22, 0.04, 0.20]), np.array([0.004, 0.008, 0.05])
+    color = mix(np.broadcast_to(horizon, direction.shape), middle, smoothstep(0.0, 0.16, y))
+    color = mix(color, top, smoothstep(0.08, 0.45, y))
+    # A low sun: a wide glow and a small bright disk.
+    toward_sun = np.maximum(dot(direction, SUN_DIR), 0.0)
+    glow = 0.35 * toward_sun ** 40 + 12.0 * toward_sun ** 2500
+    return color + glow[:, None] * np.array([1.0, 0.62, 0.30])
+
+
+def checker(scene, x):
     """A checkerboard on the ground, from the hit point's x and z."""
     k = np.mod(np.floor(x[:, 0]) + np.floor(x[:, 2]), 2.0)   # 0 or 1, alternating
-    return (0.85 + (0.35 - 0.85) * k)[:, None] * np.ones(3)
+    light, dark = scene.checker_colors
+    return mix(np.broadcast_to(light, x.shape), dark, k)
 
 
 # ---------------------------------------------------------------------
 # Topic 2: the camera. One ray through the center of each sample.
 # ---------------------------------------------------------------------
-def camera_rays(scene, width, height, samples):
+def camera_rays(scene, width, height, samples, row0, row1):
+    """Rays for image rows row0 <= j < row1 (row 0 at the bottom)."""
     # The camera's frame: three unit vectors at right angles.
     w = normalize(scene.eye - scene.target)   # backward: the camera looks along -w
     u = normalize(np.cross(UP, w))            # right
@@ -135,9 +232,9 @@ def camera_rays(scene, width, height, samples):
     # samples x samples sub-pixel positions per pixel (anti-aliasing).
     # With samples = 1 this is the pixel center (i + 0.5, j + 0.5).
     sub = (np.arange(samples) + 0.5) / samples
-    px = (np.arange(width)[:, None] + sub[None, :]).ravel()      # W * samples
-    py = (np.arange(height)[:, None] + sub[None, :]).ravel()     # H * samples
-    px, py = np.meshgrid(px, py)                                 # row 0 at the bottom
+    px = (np.arange(width)[:, None] + sub[None, :]).ravel()
+    py = (np.arange(row0, row1)[:, None] + sub[None, :]).ravel()
+    px, py = np.meshgrid(px, py)
 
     # How far right (a) and up (b) of the plane's center each sample is.
     a = (px.ravel() / width - 0.5) * plane_w
@@ -227,9 +324,9 @@ def trace_scene(scene, origin, direction):
     m = np.isfinite(t)
     if m.any():
         best_t[m] = t[m]
-        color[m] = checker(ray_at(origin[m], direction[m], t[m]))
+        color[m] = checker(scene, ray_at(origin[m], direction[m], t[m]))
         normal[m] = scene.plane_normal
-        mirror[m] = 0.0
+        mirror[m] = scene.plane_mirror
 
     for tri in scene.triangles:
         t = hit_triangle(origin, direction, tri.a, tri.b, tri.c, 0.0, best_t)
@@ -249,28 +346,36 @@ def trace_scene(scene, origin, direction):
 
 
 # ---------------------------------------------------------------------
-# Topics 7-8: shading with a point light and a shadow ray.
+# Topics 7-8: shading, with one shadow ray per light.
 # ---------------------------------------------------------------------
-def shade(scene, direction, x, color, n):
+def shade(scene, direction, x, color, n, rng):
     """The color at hit points x (normals n, unit, facing the ray)."""
-    to_light = scene.light_pos - x
-    light_dist = np.linalg.norm(to_light, axis=-1)   # how far away the light is
-    l = to_light / light_dist[:, None]               # unit, toward the light
+    result = scene.ambient * color
+    v = -direction                                       # unit, toward the eye
 
-    ambient = AMBIENT * color
-    diffuse = np.maximum(dot(n, l), 0.0)
+    for light in scene.lights:
+        # A light with a size: each ray aims at a random point of the ball.
+        # Near a shadow's edge only some rays of a pixel reach the light, so
+        # the edge comes out soft once the pixel's rays are averaged.
+        target = light.pos
+        if light.size > 0.0:
+            target = light.pos + light.size * normalize(rng.normal(size=x.shape)) * rng.random((x.shape[0], 1)) ** (1 / 3)
 
-    # The shadow ray: from x toward the light, started a tiny step off the
-    # surface. Only a hit CLOSER than the light blocks it.
-    blocker_t, _, _, _ = trace_scene(scene, x + EPSILON * n, l)
-    lit = (diffuse > 0.0) & ~(blocker_t < light_dist)
+        to_light = target - x
+        light_dist = np.linalg.norm(to_light, axis=-1)   # how far away the light is
+        l = to_light / light_dist[:, None]               # unit, toward the light
+        diffuse = np.maximum(dot(n, l), 0.0)
 
-    v = -direction                                   # unit, toward the eye
-    h = normalize(l + v)                             # the half vector
-    specular = np.power(np.maximum(dot(n, h), 0.0), scene.shininess)
+        # The shadow ray: from x toward the light, started a tiny step off
+        # the surface. Only a hit CLOSER than the light blocks it.
+        blocker_t, _, _, _ = trace_scene(scene, x + EPSILON * n, l)
+        lit = (diffuse > 0.0) & ~(blocker_t < light_dist)
 
-    direct = diffuse[:, None] * color + SPECULAR * specular[:, None]   # white highlight
-    return ambient + np.where(lit[:, None], direct, 0.0)
+        h = normalize(l + v)                             # the half vector
+        specular = np.power(np.maximum(dot(n, h), 0.0), scene.shininess)
+        direct = (diffuse[:, None] * color + SPECULAR * specular[:, None]) * light.color
+        result = result + np.where(lit[:, None], direct, 0.0)
+    return result
 
 
 # ---------------------------------------------------------------------
@@ -281,10 +386,9 @@ def reflect_dir(d, n):
     return d - 2.0 * dot(d, n)[:, None] * n
 
 
-def render(scene, width=640, height=480, samples=2, max_depth=5):
-    origin, direction = camera_rays(scene, width, height, samples)
+def trace_rays(scene, origin, direction, max_depth, rng):
+    """The color each ray sees."""
     n_rays = origin.shape[0]
-
     color = np.zeros((n_rays, 3))
     weight = np.ones(n_rays)             # how much the current ray still counts
     alive = np.arange(n_rays)            # which samples are still being followed
@@ -295,7 +399,7 @@ def render(scene, width=640, height=480, samples=2, max_depth=5):
 
         # The sky: done.
         miss = ~hit
-        color[alive[miss]] += weight[miss, None] * background(direction[miss])
+        color[alive[miss]] += weight[miss, None] * background(scene, direction[miss])
 
         # Keep only the rays that hit something.
         alive, weight = alive[hit], weight[hit]
@@ -304,9 +408,15 @@ def render(scene, width=640, height=480, samples=2, max_depth=5):
         if alive.size == 0:
             break
 
+        # Fog: the farther the hit, the more of the fog's color replaces it.
+        if scene.fog > 0.0:
+            fog = 1.0 - np.exp(-scene.fog * t)
+            color[alive] += (weight * fog)[:, None] * scene.fog_color
+            weight = weight * (1.0 - fog)
+
         # The surface's own light, for the part that is not mirror.
         x = ray_at(origin, direction, t)
-        color[alive] += (weight * (1.0 - mirror))[:, None] * shade(scene, direction, x, hit_color, n)
+        color[alive] += (weight * (1.0 - mirror))[:, None] * shade(scene, direction, x, hit_color, n, rng)
 
         # Stop at a surface that is not a mirror, or at the depth limit.
         if bounce == max_depth:
@@ -321,34 +431,58 @@ def render(scene, width=640, height=480, samples=2, max_depth=5):
         n = n[go_on]
         direction = reflect_dir(direction[go_on], n)
         origin = x[go_on] + EPSILON * n
+    return color
 
-    # Average the samples of each pixel, and put row 0 at the bottom.
-    s = samples
-    img = color.reshape(height, s, width, s, 3).mean(axis=(1, 3))
-    img = np.flipud(img)
-    return (np.clip(img, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8), n_rays
+
+def tone_map(color):
+    """Filmic curve (ACES fit by K. Narkowicz), then gamma for the screen."""
+    c = color * 0.9
+    c = (c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14)
+    return np.clip(c, 0.0, 1.0) ** (1.0 / 2.2)
+
+
+def render(scene, width, height, samples, max_depth, progress=None):
+    rng = np.random.default_rng(7)
+    image = np.zeros((height, width, 3))
+    n_rays = 0
+    # A band of rows at a time, to keep the arrays a reasonable size.
+    band = max(1, 400_000 // (width * samples * samples))
+    for row0 in range(0, height, band):
+        row1 = min(height, row0 + band)
+        origin, direction = camera_rays(scene, width, height, samples, row0, row1)
+        n_rays += origin.shape[0]
+        color = trace_rays(scene, origin, direction, max_depth, rng)
+        # Average the samples of each pixel.
+        image[row0:row1] = color.reshape(row1 - row0, samples, width, samples, 3).mean(axis=(1, 3))
+        if progress:
+            progress(row1 / height)
+
+    image = tone_map(image) if scene.tone_map else np.clip(image, 0.0, 1.0)
+    image = np.flipud(image)             # row 0 is the bottom of the picture
+    return (image * 255.0 + 0.5).astype(np.uint8), n_rays
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Standalone ray tracer (sphere, plane, triangle, shadows, reflection).")
-    ap.add_argument("--width", type=int, default=640)
-    ap.add_argument("--height", type=int, default=480)
-    ap.add_argument("--samples", type=int, default=2, help="anti-aliasing: samples x samples rays per pixel")
-    ap.add_argument("--depth", type=int, default=5, help="how many times a ray may bounce")
-    ap.add_argument("--activity-scene", action="store_true", help="only the activity's sphere, ground and triangle")
+    ap = argparse.ArgumentParser(description="Standalone ray tracer: spheres, plane, triangles, soft shadows, reflection.")
+    ap.add_argument("--width", type=int, default=1280)
+    ap.add_argument("--height", type=int, default=720)
+    ap.add_argument("--samples", type=int, default=3, help="anti-aliasing: samples x samples rays per pixel")
+    ap.add_argument("--depth", type=int, default=6, help="how many times a ray may bounce")
+    ap.add_argument("--activity-scene", action="store_true", help="the activity's sphere, ground and triangle")
     ap.add_argument("--out", default="render.png")
     ap.add_argument("--show", action="store_true", help="open the image in the default viewer")
     args = ap.parse_args()
 
-    scene = Scene(activity_scene=args.activity_scene)
+    scene = Scene() if args.activity_scene else ShowcaseScene()
     start = time.time()
-    pixels, n_rays = render(scene, args.width, args.height, args.samples, args.depth)
+    pixels, n_rays = render(scene, args.width, args.height, args.samples, args.depth,
+                            progress=lambda f: print(f"\rrendering {100 * f:5.1f}%", end="", flush=True))
     elapsed = time.time() - start
 
     image = Image.fromarray(pixels, "RGB")
     image.save(args.out)
-    print(f"{args.width} x {args.height}, {n_rays:,} camera rays, max depth {args.depth}: "
-          f"{elapsed:.2f} s -> {args.out}")
+    print(f"\r{args.width} x {args.height}, {n_rays:,} camera rays, max depth {args.depth}: "
+          f"{elapsed:.1f} s -> {args.out}")
     if args.show:
         image.show()
 

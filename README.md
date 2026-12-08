@@ -13,18 +13,19 @@ pip install -r requirements.txt
 python raytracer.py --show
 ```
 
-This writes `render.png` (640 x 480) and opens it.
+This writes `render.png` (1280 x 720) and opens it. The full-size render takes a minute or two;
+add `--width 640 --height 360 --samples 2` for a quick preview.
 
 | Option | Meaning | Default |
 | --- | --- | --- |
-| `--width`, `--height` | image size in pixels | 640, 480 |
-| `--samples` | anti-aliasing: samples x samples rays per pixel | 2 |
-| `--depth` | how many times a ray may bounce | 5 |
+| `--width`, `--height` | image size in pixels | 1280, 720 |
+| `--samples` | anti-aliasing: samples x samples rays per pixel | 3 |
+| `--depth` | how many times a ray may bounce | 6 |
 | `--activity-scene` | only the activity's sphere, ground and triangle | off |
 | `--out` | output file | `render.png` |
 | `--show` | open the image in the default viewer | off |
 
-`python raytracer.py --activity-scene --depth 1 --out render-activity-scene.png`
+`python raytracer.py --activity-scene --width 640 --height 480 --samples 2 --depth 1 --out render-activity-scene.png`
 reproduces the activity's own scene:
 
 ![The activity's scene](render-activity-scene.png)
@@ -47,6 +48,10 @@ all rays at once as NumPy arrays, so "for each pixel" is an array operation.
 
 ## Added beyond the activity
 
-- Anti-aliasing: several rays per pixel, averaged.
 - The scene is lists of objects, so it can hold any number of spheres and triangles.
-- Two more spheres, one of them a mirror, so reflections show other reflections.
+- Three colored lights. Each has a size, and every shadow ray aims at a random point
+  of it, which gives soft shadow edges once a pixel's rays are averaged.
+- A mirror-polished floor: the ground plane has a mirror amount, like the sphere.
+- Crystals (octahedra) built from eight triangles each.
+- A dusk sky with a low sun, and fog that fades the floor toward the horizon.
+- Anti-aliasing (several rays per pixel) and filmic tone mapping with gamma.

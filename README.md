@@ -44,6 +44,7 @@ all rays at once as NumPy arrays, so "for each pixel" is an array operation.
 | `shade` | 7-8. Ambient + diffuse + specular, with a shadow ray to a point light |
 | `render` | 9. Reflection as a loop with a running weight |
 
+
 ## Added beyond the activity
 
 - Anti-aliasing: several rays per pixel, averaged.
